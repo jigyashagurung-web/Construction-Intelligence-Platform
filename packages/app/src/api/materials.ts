@@ -1,5 +1,12 @@
 import { supabase } from '@/lib/supabase'
-import type { Material, ProjectMaterial, MaterialTransaction, TransactionType } from '@/types'
+import type {
+  Material,
+  ProjectMaterial,
+  MaterialTransaction,
+  TransactionType,
+  BoqMaterialLink,
+  MaterialAggregates,
+} from '@/types'
 
 // ---- Catalogue ---------------------------------------------------------
 
@@ -102,4 +109,70 @@ export async function recordTransaction(input: {
   if (stockErr) console.warn('adjust_material_stock RPC not found — run migration 002', stockErr)
 
   return txn as MaterialTransaction
+}
+
+// ---- BOQ-Material Links -------------------------------------------------
+
+export async function fetchBoqMaterialLinks(
+  projectId: string,
+  materialId: string
+): Promise<BoqMaterialLink[]> {
+  const { data, error } = await supabase
+    .from('boq_material_links')
+    .select('*, boq_item:boq_items(*)')
+    .eq('project_id', projectId)
+    .eq('material_id', materialId)
+    .order('created_at', { ascending: false })
+  if (error) throw error
+  return data as BoqMaterialLink[]
+}
+
+export async function createBoqMaterialLink(input: {
+  project_id: string
+  material_id: string
+  boq_item_id: string
+  quantity_per_unit: number
+}): Promise<BoqMaterialLink> {
+  const { data: { user } } = await supabase.auth.getUser()
+  const { data, error } = await supabase
+    .from('boq_material_links')
+    .insert({ ...input, created_by: user?.id })
+    .select('*, boq_item:boq_items(*)')
+    .single()
+  if (error) throw error
+  return data as BoqMaterialLink
+}
+
+export async function updateBoqMaterialLink(
+  id: string,
+  updates: { quantity_per_unit: number }
+): Promise<BoqMaterialLink> {
+  const { data, error } = await supabase
+    .from('boq_material_links')
+    .update(updates)
+    .eq('id', id)
+    .select('*, boq_item:boq_items(*)')
+    .single()
+  if (error) throw error
+  return data as BoqMaterialLink
+}
+
+export async function deleteBoqMaterialLink(id: string): Promise<void> {
+  const { error } = await supabase
+    .from('boq_material_links')
+    .delete()
+    .eq('id', id)
+  if (error) throw error
+}
+
+// ---- Material Aggregates (Required/Ordered/Consumed) --------------------
+
+export async function fetchMaterialAggregates(
+  projectId: string
+): Promise<MaterialAggregates[]> {
+  const { data, error } = await supabase.rpc('get_project_material_aggregates', {
+    p_project_id: projectId,
+  })
+  if (error) throw error
+  return data as MaterialAggregates[]
 }

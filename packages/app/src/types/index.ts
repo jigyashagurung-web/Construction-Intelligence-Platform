@@ -192,3 +192,29 @@ export interface MaterialTransaction {
   created_at: string
   material?: Material
 }
+
+// ---- BOQ-Material Links ------------------------------------------------
+
+export interface BoqMaterialLink {
+  id: string
+  project_id: string
+  material_id: string
+  boq_item_id: string
+  quantity_per_unit: number
+  created_by: string | null
+  created_at: string
+  boq_item?: BOQItem
+}
+
+export interface MaterialAggregates {
+  material_id: string
+  required: number
+  ordered: number
+  consumed: number
+}
+
+export interface ProjectMaterialWithAggregates extends ProjectMaterial {
+  required: number
+  ordered: number
+  consumed: number
+}

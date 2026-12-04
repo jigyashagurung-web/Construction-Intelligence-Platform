@@ -1,17 +1,20 @@
-import { useState } from 'react'
+import { useState, useMemo } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowLeft, Plus, Loader2, Package, Search,
-  AlertTriangle, X, ArrowDownToLine, ArrowUpFromLine,
+  AlertTriangle, X, ArrowDownToLine, ArrowUpFromLine, Link2, Trash2,
 } from 'lucide-react'
 import {
   fetchProjectMaterials, fetchMaterials, fetchTransactions,
   createMaterial, upsertProjectMaterial, recordTransaction,
+  fetchMaterialAggregates, fetchBoqMaterialLinks,
+  createBoqMaterialLink, updateBoqMaterialLink, deleteBoqMaterialLink,
 } from '@/api/materials'
+import { fetchBOQItems } from '@/api/boq'
 import { fetchProject } from '@/api/projects'
 import { useAuthStore } from '@/store/authStore'
-import type { ProjectMaterial, MaterialTransaction, TransactionType } from '@/types'
+import type { ProjectMaterial, MaterialTransaction, TransactionType, MaterialAggregates, BOQItem, BoqMaterialLink } from '@/types'
 
 const fmt = new Intl.NumberFormat('en-NP', { maximumFractionDigits: 2 })
 const CATEGORIES = ['Aggregate', 'Steel', 'Cement', 'Timber', 'Electrical', 'Plumbing', 'Paint', 'Hardware', 'Other']
@@ -29,6 +32,7 @@ export function MaterialsPage() {
   const [catFilter, setCatFilter]   = useState('All')
   const [showAddMaterial, setShowAddMaterial] = useState(false)
   const [showTransaction, setShowTransaction] = useState<TransactionType | null>(null)
+  const [showLinkDialog, setShowLinkDialog] = useState(false)
   const [selectedPM, setSelectedPM] = useState<ProjectMaterial | null>(null)
 
   const { data: project } = useQuery({
@@ -55,6 +59,20 @@ export function MaterialsPage() {
     enabled: !!projectId && tab === 'history',
   })
 
+  // Fetch material aggregates (Required/Ordered/Consumed)
+  const { data: aggregates = [] } = useQuery({
+    queryKey: ['material_aggregates', projectId],
+    queryFn: () => fetchMaterialAggregates(projectId!),
+    enabled: !!projectId,
+  })
+
+  // Build a map for efficient lookup
+  const aggregatesMap = useMemo(() => {
+    const map = new Map<string, MaterialAggregates>()
+    aggregates.forEach((agg) => map.set(agg.material_id, agg))
+    return map
+  }, [aggregates])
+
   const createMatMut = useMutation({
     mutationFn: createMaterial,
     onSuccess: () => { qc.invalidateQueries({ queryKey: ['materials_catalogue'] }); setShowAddMaterial(false) },
@@ -70,6 +88,7 @@ export function MaterialsPage() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['project_materials', projectId] })
       qc.invalidateQueries({ queryKey: ['transactions', projectId] })
+      qc.invalidateQueries({ queryKey: ['material_aggregates', projectId] })
       setShowTransaction(null)
       setSelectedPM(null)
     },
@@ -86,6 +105,17 @@ export function MaterialsPage() {
     (pm) => pm.on_hand > 0 && pm.on_hand <= pm.reorder_point
   ).length
   const outOfStockCount = projectMaterials.filter((pm) => pm.on_hand === 0).length
+
+  // New procurement alerts
+  const underOrderedCount = filtered.filter((pm) => {
+    const agg = aggregatesMap.get(pm.material_id)
+    return agg && agg.required > agg.ordered
+  }).length
+
+  const overConsumedCount = filtered.filter((pm) => {
+    const agg = aggregatesMap.get(pm.material_id)
+    return agg && agg.consumed > agg.ordered
+  }).length
 
   return (
     <div className="flex flex-col h-full">
@@ -117,6 +147,18 @@ export function MaterialsPage() {
                 <span className="flex items-center gap-1 text-red-500">
                   <AlertTriangle size={11} />
                   {outOfStockCount} out of stock
+                </span>
+              )}
+              {underOrderedCount > 0 && (
+                <span className="flex items-center gap-1 text-amber-600">
+                  <AlertTriangle size={11} />
+                  {underOrderedCount} under-ordered
+                </span>
+              )}
+              {overConsumedCount > 0 && (
+                <span className="flex items-center gap-1 text-red-600">
+                  <AlertTriangle size={11} />
+                  {overConsumedCount} over-consumed
                 </span>
               )}
             </div>
@@ -193,17 +235,26 @@ export function MaterialsPage() {
                   <tr className="text-xs text-gray-500 font-medium">
                     <th className="px-4 py-2.5 text-left">Material</th>
                     <th className="px-4 py-2.5 text-left w-24">Category</th>
+                    <th className="px-4 py-2.5 text-right w-24">Required</th>
+                    <th className="px-4 py-2.5 text-right w-24">Ordered</th>
+                    <th className="px-4 py-2.5 text-right w-24">Consumed</th>
                     <th className="px-4 py-2.5 text-right w-24">On Hand</th>
                     <th className="px-4 py-2.5 text-right w-24">Reorder At</th>
                     <th className="px-4 py-2.5 text-right w-28">Unit Cost (NPR)</th>
                     <th className="px-4 py-2.5 text-center w-20">Status</th>
-                    <th className="px-4 py-2.5 w-28" />
+                    <th className="px-4 py-2.5 w-36" />
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-100">
                   {filtered.map((pm) => {
                     const isLow = pm.on_hand > 0 && pm.on_hand <= pm.reorder_point
                     const isOut = pm.on_hand === 0
+                    const agg = aggregatesMap.get(pm.material_id)
+                    const required = agg?.required ?? 0
+                    const ordered = agg?.ordered ?? 0
+                    const consumed = agg?.consumed ?? 0
+                    const isUnderOrdered = required > ordered
+                    const isOverConsumed = consumed > ordered
                     return (
                       <tr key={pm.id} className="hover:bg-gray-50 group">
                         <td className="px-4 py-2.5">
@@ -212,6 +263,15 @@ export function MaterialsPage() {
                         </td>
                         <td className="px-4 py-2.5 text-xs text-gray-500">
                           {pm.material?.category ?? '—'}
+                        </td>
+                        <td className={`px-4 py-2.5 text-right tabular-nums font-medium ${isUnderOrdered ? 'text-amber-600' : 'text-gray-800'}`}>
+                          {fmt.format(required)}
+                        </td>
+                        <td className="px-4 py-2.5 text-right tabular-nums text-gray-800">
+                          {fmt.format(ordered)}
+                        </td>
+                        <td className={`px-4 py-2.5 text-right tabular-nums font-medium ${isOverConsumed ? 'text-red-600' : 'text-gray-800'}`}>
+                          {fmt.format(consumed)}
                         </td>
                         <td className={`px-4 py-2.5 text-right tabular-nums font-medium ${isOut ? 'text-red-500' : isLow ? 'text-yellow-600' : 'text-gray-800'}`}>
                           {fmt.format(pm.on_hand)} {pm.material?.unit}
@@ -233,6 +293,14 @@ export function MaterialsPage() {
                         </td>
                         <td className="px-4 py-2.5">
                           <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                            <button
+                              onClick={() => { setSelectedPM(pm); setShowLinkDialog(true) }}
+                              title="Link to BOQ"
+                              className="flex items-center gap-1 px-2 py-1 text-xs rounded bg-blue-50 text-blue-700 hover:bg-blue-100 transition-colors"
+                            >
+                              <Link2 size={11} />
+                              BOQ
+                            </button>
                             <button
                               onClick={() => { setSelectedPM(pm); setShowTransaction('grn') }}
                               title="Record GRN"
@@ -328,6 +396,15 @@ export function MaterialsPage() {
           }
           loading={txnMut.isPending}
           error={txnMut.error?.message ?? null}
+        />
+      )}
+
+      {/* BOQ Link dialog */}
+      {showLinkDialog && selectedPM && (
+        <BoqMaterialLinkDialog
+          projectId={projectId!}
+          pm={selectedPM}
+          onClose={() => { setShowLinkDialog(false); setSelectedPM(null) }}
         />
       )}
     </div>
@@ -607,6 +684,221 @@ function TransactionDialog({
             </button>
           </div>
         </form>
+      </div>
+    </div>
+  )
+}
+
+// ---------------------------------------------------------------------------
+// BOQ Material Link dialog
+
+function BoqMaterialLinkDialog({
+  projectId, pm, onClose,
+}: {
+  projectId: string
+  pm: ProjectMaterial
+  onClose: () => void
+}) {
+  const qc = useQueryClient()
+  const [selectedBoqId, setSelectedBoqId] = useState('')
+  const [qtyPerUnit, setQtyPerUnit] = useState('1')
+  const [editingLink, setEditingLink] = useState<{ id: string; qty: string } | null>(null)
+
+  // Fetch existing links for this material
+  const { data: links = [], isLoading: loadingLinks } = useQuery({
+    queryKey: ['boq_material_links', projectId, pm.material_id],
+    queryFn: () => fetchBoqMaterialLinks(projectId, pm.material_id),
+  })
+
+  // Fetch all BOQ items for this project
+  const { data: boqItems = [], isLoading: loadingBoq } = useQuery({
+    queryKey: ['boq_items', projectId],
+    queryFn: () => fetchBOQItems(projectId),
+  })
+
+  // Filter out already-linked BOQ items
+  const linkedIds = new Set(links.map((l) => l.boq_item_id))
+  const availableBoqItems = boqItems.filter((bi) => !linkedIds.has(bi.id) && bi.status === 'active')
+
+  const createMut = useMutation({
+    mutationFn: createBoqMaterialLink,
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['boq_material_links', projectId, pm.material_id] })
+      qc.invalidateQueries({ queryKey: ['material_aggregates', projectId] })
+      setSelectedBoqId('')
+      setQtyPerUnit('1')
+    },
+  })
+
+  const updateMut = useMutation({
+    mutationFn: ({ id, qty }: { id: string; qty: number }) => updateBoqMaterialLink(id, { quantity_per_unit: qty }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['boq_material_links', projectId, pm.material_id] })
+      qc.invalidateQueries({ queryKey: ['material_aggregates', projectId] })
+      setEditingLink(null)
+    },
+  })
+
+  const deleteMut = useMutation({
+    mutationFn: deleteBoqMaterialLink,
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['boq_material_links', projectId, pm.material_id] })
+      qc.invalidateQueries({ queryKey: ['material_aggregates', projectId] })
+    },
+  })
+
+  const handleAddLink = (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!selectedBoqId || !qtyPerUnit) return
+    createMut.mutate({
+      project_id: projectId,
+      material_id: pm.material_id,
+      boq_item_id: selectedBoqId,
+      quantity_per_unit: Number(qtyPerUnit),
+    })
+  }
+
+  const handleSaveEdit = () => {
+    if (!editingLink || !editingLink.qty) return
+    updateMut.mutate({ id: editingLink.id, qty: Number(editingLink.qty) })
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 px-4">
+      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-lg max-h-[80vh] flex flex-col">
+        <div className="flex items-center justify-between px-6 py-4 border-b border-gray-100 flex-shrink-0">
+          <div>
+            <h2 className="font-semibold text-gray-900">Link to BOQ</h2>
+            <p className="text-xs text-gray-500 mt-0.5">{pm.material?.name} ({pm.material?.unit})</p>
+          </div>
+          <button onClick={onClose} className="text-gray-400 hover:text-gray-600"><X size={18} /></button>
+        </div>
+
+        <div className="flex-1 overflow-y-auto px-6 py-4 space-y-4">
+          {/* Existing links */}
+          <div>
+            <h3 className="text-xs font-medium text-gray-600 mb-2">Linked BOQ Items</h3>
+            {loadingLinks ? (
+              <div className="flex justify-center py-4"><Loader2 size={16} className="animate-spin text-gray-400" /></div>
+            ) : links.length === 0 ? (
+              <p className="text-sm text-gray-400 py-2">No BOQ items linked yet.</p>
+            ) : (
+              <div className="space-y-2">
+                {links.map((link) => (
+                  <div key={link.id} className="flex items-center gap-2 bg-gray-50 rounded-lg px-3 py-2">
+                    <div className="flex-1 min-w-0">
+                      <p className="text-sm font-medium text-gray-800 truncate">{link.boq_item?.description}</p>
+                      <p className="text-xs text-gray-500">
+                        {link.boq_item?.wbs_code} · {link.boq_item?.quantity} {link.boq_item?.unit}
+                      </p>
+                    </div>
+                    {editingLink?.id === link.id ? (
+                      <div className="flex items-center gap-1">
+                        <input
+                          type="number"
+                          className="w-20 px-2 py-1 text-xs border border-gray-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-500"
+                          value={editingLink.qty}
+                          onChange={(e) => setEditingLink({ ...editingLink, qty: e.target.value })}
+                          step="any"
+                          min="0.000001"
+                        />
+                        <button
+                          onClick={handleSaveEdit}
+                          disabled={updateMut.isPending}
+                          className="px-2 py-1 text-xs bg-blue-600 text-white rounded hover:bg-blue-700 disabled:opacity-50"
+                        >
+                          Save
+                        </button>
+                        <button
+                          onClick={() => setEditingLink(null)}
+                          className="px-2 py-1 text-xs text-gray-500 hover:text-gray-700"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="flex items-center gap-2">
+                        <button
+                          onClick={() => setEditingLink({ id: link.id, qty: String(link.quantity_per_unit) })}
+                          className="text-xs text-gray-600 hover:text-blue-600 px-2 py-1 rounded hover:bg-blue-50"
+                        >
+                          {link.quantity_per_unit} per unit
+                        </button>
+                        <button
+                          onClick={() => deleteMut.mutate(link.id)}
+                          disabled={deleteMut.isPending}
+                          className="text-gray-400 hover:text-red-500 disabled:opacity-50"
+                          title="Remove link"
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Add new link */}
+          <div className="border-t border-gray-100 pt-4">
+            <h3 className="text-xs font-medium text-gray-600 mb-2">Add Link</h3>
+            {loadingBoq ? (
+              <div className="flex justify-center py-4"><Loader2 size={16} className="animate-spin text-gray-400" /></div>
+            ) : availableBoqItems.length === 0 ? (
+              <p className="text-sm text-gray-400 py-2">All active BOQ items are already linked.</p>
+            ) : (
+              <form onSubmit={handleAddLink} className="space-y-3">
+                <div>
+                  <label className="block text-xs text-gray-500 mb-1">BOQ Item</label>
+                  <select
+                    className={inp2}
+                    value={selectedBoqId}
+                    onChange={(e) => setSelectedBoqId(e.target.value)}
+                  >
+                    <option value="">Select a BOQ item…</option>
+                    {availableBoqItems.map((bi) => (
+                      <option key={bi.id} value={bi.id}>
+                        {bi.wbs_code ? `${bi.wbs_code} — ` : ''}{bi.description} ({bi.quantity} {bi.unit})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs text-gray-500 mb-1">
+                    Quantity per unit ({pm.material?.unit} per 1 {boqItems.find(b => b.id === selectedBoqId)?.unit || 'BOQ unit'})
+                  </label>
+                  <input
+                    type="number"
+                    className={inp2}
+                    value={qtyPerUnit}
+                    onChange={(e) => setQtyPerUnit(e.target.value)}
+                    placeholder="e.g., 7.5"
+                    step="any"
+                    min="0.000001"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={!selectedBoqId || !qtyPerUnit || createMut.isPending}
+                  className="w-full py-2 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed text-sm text-white font-medium flex items-center justify-center gap-2 transition-colors"
+                >
+                  {createMut.isPending && <Loader2 size={13} className="animate-spin" />}
+                  Add Link
+                </button>
+              </form>
+            )}
+          </div>
+        </div>
+
+        <div className="flex-shrink-0 px-6 py-4 border-t border-gray-100">
+          <button
+            onClick={onClose}
+            className="w-full py-2 rounded-lg border border-gray-200 text-sm text-gray-600 hover:bg-gray-50 transition-colors"
+          >
+            Done
+          </button>
+        </div>
       </div>
     </div>
   )
